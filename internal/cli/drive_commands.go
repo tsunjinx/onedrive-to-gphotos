@@ -100,12 +100,16 @@ func driveTask(ctx context.Context, args []string, input io.Reader, out, errOut 
 			return fail(e)
 		}
 		dir := filepath.Join(base, *id)
-		unlock, e := joblock.Acquire(filepath.Join(dir, "job.lock"))
-		if e != nil {
-			return fail(e)
+		if command != "status" && command != "report" {
+			unlock, e := joblock.Acquire(filepath.Join(dir, "job.lock"))
+			if e != nil {
+				return fail(e)
+			}
+			defer unlock()
+			store, e = journal.Open(filepath.Join(dir, "progress.db"), key, false)
+		} else {
+			store, e = journal.OpenReadOnly(filepath.Join(dir, "progress.db"), key)
 		}
-		defer unlock()
-		store, e = journal.Open(filepath.Join(dir, "progress.db"), key, false)
 		if e != nil {
 			return fail(e)
 		}
@@ -396,22 +400,22 @@ func driveReport(s *journal.Store, m drivemigration.Meta, format string, out io.
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Source < rows[j].Source })
 	if format == "json" {
+		safeMeta := m
+		safeMeta.SourceSubject = ""
+		safeMeta.SourceClient = ""
+		safeMeta.DestinationSubject = ""
+		safeMeta.DestinationClient = ""
 		return json.NewEncoder(out).Encode(struct {
 			Job   drivemigration.Meta `json:"job"`
 			Items []driveReportRow    `json:"items"`
-		}{m, rows})
+		}{safeMeta, rows})
 	}
 	w := csv.NewWriter(out)
 	if e = w.Write([]string{"source", "folder", "bytes", "state", "destination_id", "reason", "verification"}); e != nil {
 		return e
 	}
 	for _, r := range rows {
-		source := r.Source
-		trimmed := strings.TrimLeft(source, " \t\r\n")
-		if strings.HasPrefix(trimmed, "=") || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "@") {
-			source = "'" + source
-		}
-		if e = w.Write([]string{source, strconv.FormatBool(r.Folder), strconv.FormatInt(r.Bytes, 10), r.State, r.DestinationID, r.Reason, r.Verification}); e != nil {
+		if e = w.Write([]string{csvSafe(r.Source), strconv.FormatBool(r.Folder), strconv.FormatInt(r.Bytes, 10), r.State, csvSafe(r.DestinationID), csvSafe(r.Reason), r.Verification}); e != nil {
 			return e
 		}
 	}
@@ -427,7 +431,7 @@ func driveReport(s *journal.Store, m drivemigration.Meta, format string, out io.
 			status = "job_verified_with_exclusions"
 		}
 	}
-	if err := w.Write([]string{"", "", "", status, "", m.FinalError, ""}); err != nil {
+	if err := w.Write([]string{"", "", "", status, "", csvSafe(m.FinalError), ""}); err != nil {
 		return err
 	}
 	w.Flush()

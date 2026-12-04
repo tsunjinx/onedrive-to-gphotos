@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"od2gp/internal/googlephotos"
@@ -24,7 +25,8 @@ func metadataMatches(source onedrive.Item, m googlephotos.Media) bool {
 	h, e2 := strconv.ParseInt(m.Metadata.Height, 10, 64)
 	a, e3 := time.Parse(time.RFC3339Nano, source.TakenTime)
 	b, e4 := time.Parse(time.RFC3339Nano, m.Metadata.CreationTime)
-	return e1 == nil && e2 == nil && e3 == nil && e4 == nil && w == source.Width && h == source.Height && a.Equal(b)
+	dimsMatch := (w == source.Width && h == source.Height) || (w == source.Height && h == source.Width)
+	return e1 == nil && e2 == nil && e3 == nil && e4 == nil && dimsMatch && a.Equal(b)
 }
 
 // VerifyReviews applies the user's filename+metadata policy, not byte identity.
@@ -46,10 +48,6 @@ func (e *Engine) VerifyReviews(ctx context.Context, meta *Meta) (result error) {
 	if !ok {
 		return nil
 	}
-	ids, err := e.Store.IDs()
-	if err != nil {
-		return err
-	}
 	type review struct {
 		id        int64
 		item      Item
@@ -58,22 +56,22 @@ func (e *Engine) VerifyReviews(ctx context.Context, meta *Meta) (result error) {
 		ambiguous bool
 	}
 	var reviews []*review
-	for _, id := range ids {
+	if err := e.Store.LoadRecords("needs_review", func(id int64, _ string, plain []byte) error {
 		var item Item
-		if err := e.Store.Load(id, &item); err != nil {
+		if err := json.Unmarshal(plain, &item); err != nil {
 			return err
-		}
-		if item.State != "needs_review" {
-			continue
 		}
 		source, err := sourceMetadata.StatMetadata(ctx, item.Path)
 		if err != nil {
 			return err
 		}
 		if !sameVersion(source, item.Source) || source.Width <= 0 || source.Height <= 0 || source.TakenTime == "" {
-			continue
+			return nil
 		}
 		reviews = append(reviews, &review{id: id, item: item, source: source})
+		return nil
+	}); err != nil {
+		return err
 	}
 	if len(reviews) == 0 {
 		return nil

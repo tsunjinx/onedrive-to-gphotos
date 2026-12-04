@@ -125,7 +125,16 @@ func (c Client) walkCheckpoint(ctx context.Context, folder string, store *journa
 		fmt.Fprintf(out, "Saved delta page %d: %d entries, %s. Scan checkpoint retained.\n", state.Pages, len(page.Value), time.Since(started).Round(time.Millisecond))
 	}
 	fmt.Fprintf(out, "Resolving inventory from %d saved delta pages...\n", state.Pages)
-	// Resolve each hierarchy from disk; bound recursion and never trust path text.
+	// Resolve each hierarchy from disk; memoize resolved folder paths so large
+	// libraries do not re-query and re-decrypt ancestor chains on every file.
+	type resolvedFolder struct {
+		path      string
+		excluded  bool
+		isPackage bool
+		isFolder  bool
+		isRoot    bool
+	}
+	folderCache := map[string]resolvedFolder{}
 	var resolve func(deltaItem, map[string]bool) (string, bool, error)
 	resolve = func(item deltaItem, chain map[string]bool) (string, bool, error) {
 		if err := ctx.Err(); err != nil {
@@ -133,6 +142,9 @@ func (c Client) walkCheckpoint(ctx context.Context, folder string, store *journa
 		}
 		if present(item.Deleted) {
 			return "", true, nil
+		}
+		if cached, ok := folderCache[item.ID]; ok {
+			return cached.path, cached.excluded, nil
 		}
 		if chain[item.ID] || len(chain) > 512 {
 			return "", false, errors.New("delta hierarchy cycle or excessive depth")
@@ -142,6 +154,7 @@ func (c Client) walkCheckpoint(ctx context.Context, folder string, store *journa
 			if item.Parent != nil && item.Parent.Drive != "" && item.Parent.Drive != c.Drive {
 				return "", false, errors.New("delta root drive mismatch")
 			}
+			folderCache[item.ID] = resolvedFolder{path: "", isRoot: true}
 			return "", false, nil
 		}
 		if item.Name == "" || item.Name == "." || item.Name == ".." || strings.ContainsAny(item.Name, "/\\\x00") {
@@ -150,21 +163,43 @@ func (c Client) walkCheckpoint(ctx context.Context, folder string, store *journa
 		if item.Parent == nil || item.Parent.ID == "" || (item.Parent.Drive != "" && item.Parent.Drive != c.Drive) {
 			return "", false, errors.New("delta parent missing or drive mismatch")
 		}
-		var parent deltaItem
-		if err := store.LoadScan(item.Parent.ID, &parent); err != nil {
-			return "", false, errors.New("delta parent unavailable; inventory incomplete")
+		var prefix string
+		var excluded bool
+		var parentIsPackage, parentIsFolder, parentIsRoot bool
+		if cached, ok := folderCache[item.Parent.ID]; ok {
+			prefix, excluded = cached.path, cached.excluded
+			parentIsPackage, parentIsFolder, parentIsRoot = cached.isPackage, cached.isFolder, cached.isRoot
+		} else {
+			var parent deltaItem
+			if err := store.LoadScan(item.Parent.ID, &parent); err != nil {
+				return "", false, errors.New("delta parent unavailable; inventory incomplete")
+			}
+			if present(parent.Deleted) {
+				return "", false, errors.New("live delta item has a deleted parent; inventory incomplete")
+			}
+			var err error
+			prefix, excluded, err = resolve(parent, chain)
+			if err != nil {
+				return "", false, err
+			}
+			parentIsPackage = parent.Package != nil
+			parentIsFolder = parent.Folder != nil
+			parentIsRoot = present(parent.Root)
+			folderCache[item.Parent.ID] = resolvedFolder{
+				path:      prefix,
+				excluded:  excluded,
+				isPackage: parentIsPackage,
+				isFolder:  parentIsFolder,
+				isRoot:    parentIsRoot,
+			}
 		}
-		if present(parent.Deleted) {
-			return "", false, errors.New("live delta item has a deleted parent; inventory incomplete")
-		}
-		prefix, excluded, err := resolve(parent, chain)
-		if err != nil || excluded {
-			return "", excluded, err
-		}
-		if folders && c.SkipPackages && parent.Package != nil {
+		if excluded {
 			return "", true, nil
 		}
-		if !present(parent.Root) && parent.Folder == nil {
+		if folders && c.SkipPackages && parentIsPackage {
+			return "", true, nil
+		}
+		if !parentIsRoot && !parentIsFolder {
 			return "", false, errors.New("delta parent is not a folder")
 		}
 		name := item.Name
@@ -182,6 +217,14 @@ func (c Client) walkCheckpoint(ctx context.Context, folder string, store *journa
 		}
 		if present(item.Remote) {
 			return "", false, errors.New("delta inventory contains an unsupported remote shortcut")
+		}
+		if item.Folder != nil || item.Package != nil {
+			folderCache[item.ID] = resolvedFolder{
+				path:      name,
+				excluded:  false,
+				isPackage: item.Package != nil,
+				isFolder:  item.Folder != nil,
+			}
 		}
 		return name, false, nil
 	}

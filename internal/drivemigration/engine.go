@@ -1,6 +1,7 @@
 package drivemigration
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"od2gp/internal/staging"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +32,55 @@ type Engine struct {
 	Wait        func(context.Context, time.Duration) error
 	mu          sync.Mutex
 	pause       time.Time
+	idMu        sync.Mutex
+	idPool      []string
+}
+
+func (e *Engine) nextTargetID(ctx context.Context) (string, error) {
+	e.idMu.Lock()
+	if len(e.idPool) > 0 {
+		id := e.idPool[0]
+		e.idPool = e.idPool[1:]
+		e.idMu.Unlock()
+		return id, nil
+	}
+	e.idMu.Unlock()
+	if batcher, ok := e.Destination.(interface {
+		GenerateIDs(context.Context, int) ([]string, error)
+	}); ok {
+		ids, err := batcher.GenerateIDs(ctx, 100)
+		if err != nil {
+			return "", err
+		}
+		e.idMu.Lock()
+		e.idPool = append(e.idPool, ids[1:]...)
+		e.idMu.Unlock()
+		return ids[0], nil
+	}
+	return e.Destination.GenerateID(ctx)
+}
+
+type taskHeap []*task
+
+func (h taskHeap) Len() int { return len(h) }
+func (h taskHeap) Less(i, j int) bool {
+	if h[i].n.Source.IsDir != h[j].n.Source.IsDir {
+		return h[i].n.Source.IsDir
+	}
+	if h[i].n.Source.Size != h[j].n.Source.Size {
+		return h[i].n.Source.Size < h[j].n.Source.Size
+	}
+	return h[i].id < h[j].id
+}
+func (h taskHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *taskHeap) Push(x any)   { *h = append(*h, x.(*task)) }
+func (h *taskHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return item
 }
 
 func wait(ctx context.Context, d time.Duration) error {
@@ -182,6 +231,60 @@ func (e *Engine) Run(ctx context.Context) error {
 	if e.Auto {
 		limit = tuner.Limit
 	}
+	// Build parent->children index and ready min-heap once so scheduling stays O(N log N)
+	// instead of rescanning and resorting all nodes on every completion or ticker tick.
+	children := make(map[string][]*task)
+	ready := &taskHeap{}
+	heap.Init(ready)
+	delayed := make(map[int64]*task)
+	var blockedFolders []*task
+	unresolved, blocked, completed := 0, 0, 0
+	var confirmedBytes int64
+	now := time.Now()
+	enqueue := func(t *task, now time.Time) {
+		if t.n.State == "completed" || t.n.State == "skipped" || t.n.State == "blocked" || active[t.id] {
+			return
+		}
+		if t.n.Source.Path != "" {
+			p := nodes[t.n.Parent]
+			if p == nil || p.n.State != "completed" {
+				return
+			}
+			t.n.ParentTarget = p.n.TargetID
+		} else if t.n.ParentTarget == "" {
+			t.n.ParentTarget = e.Meta.RootParentID
+		}
+		if now.Before(t.n.RetryAt) {
+			delayed[t.id] = t
+			return
+		}
+		delete(delayed, t.id)
+		heap.Push(ready, t)
+	}
+	for _, t := range nodes {
+		if t.n.Source.Path != "" {
+			if _, ok := nodes[t.n.Parent]; !ok {
+				return errors.New("journal parent missing")
+			}
+			children[t.n.Parent] = append(children[t.n.Parent], t)
+		}
+		if t.n.State == "completed" || t.n.State == "skipped" {
+			completed++
+			if !t.n.Source.IsDir {
+				confirmedBytes += t.n.Source.Size
+			}
+			continue
+		}
+		unresolved++
+		if t.n.State == "blocked" {
+			blocked++
+			if t.n.Source.IsDir {
+				blockedFolders = append(blockedFolders, t)
+			}
+			continue
+		}
+		enqueue(t, now)
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	started := time.Now()
@@ -195,62 +298,28 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			return err
 		}
-		var pending []*task
-		unresolved := 0
-		blocked := 0
-		completed := 0
-		var bytes int64
-		for _, t := range nodes {
-			if t.n.State == "completed" || t.n.State == "skipped" {
-				completed++
-				if !t.n.Source.IsDir {
-					bytes += t.n.Source.Size
-				}
-				continue
-			}
-			unresolved++
-			if t.n.State == "blocked" {
-				blocked++
-				continue
-			}
-			if active[t.id] || time.Now().Before(t.n.RetryAt) {
-				continue
-			}
-			if t.n.Source.Path != "" {
-				p, ok := nodes[t.n.Parent]
-				if !ok {
-					return errors.New("journal parent missing")
-				}
-				if p.n.State != "completed" {
-					continue
-				}
-				t.n.ParentTarget = p.n.TargetID
-			} else {
-				if t.n.ParentTarget == "" {
-					t.n.ParentTarget = e.Meta.RootParentID
-				}
-			}
-			pending = append(pending, t)
-		}
 		if unresolved == 0 {
 			return nil
 		}
-		sort.Slice(pending, func(i, j int) bool {
-			if pending[i].n.Source.IsDir != pending[j].n.Source.IsDir {
-				return pending[i].n.Source.IsDir
+		now = time.Now()
+		for id, t := range delayed {
+			if !now.Before(t.n.RetryAt) {
+				delete(delayed, id)
+				heap.Push(ready, t)
 			}
-			return pending[i].n.Source.Size < pending[j].n.Source.Size
-		})
+		}
 		dispatched := false
-		for _, t := range pending {
-			if count >= limit {
-				break
-			}
+		var deferred []*task
+		for count < limit && ready.Len() > 0 {
 			e.mu.Lock()
 			paused := time.Now().Before(e.pause)
 			e.mu.Unlock()
 			if paused {
 				break
+			}
+			t := heap.Pop(ready).(*task)
+			if t.n.State == "completed" || t.n.State == "skipped" || t.n.State == "blocked" || active[t.id] {
+				continue
 			}
 			required := int64(0)
 			if !t.n.Source.IsDir {
@@ -258,6 +327,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			extra := max(int64(0), required-allocated[t.id])
 			if extra > capacity-used {
+				deferred = append(deferred, t)
 				continue
 			}
 			used += extra
@@ -267,38 +337,42 @@ func (e *Engine) Run(ctx context.Context) error {
 			work <- *t
 			dispatched = true
 		}
-		if blocked > 0 && count == 0 && len(pending) == 0 && blocked == unresolved {
+		for _, t := range deferred {
+			heap.Push(ready, t)
+		}
+		if blocked > 0 && count == 0 && ready.Len() == 0 && len(delayed) == 0 && blocked == unresolved {
 			return fmt.Errorf("%d items require intervention; progress retained", blocked)
 		}
-		if !dispatched && count == 0 && len(pending) > 0 {
+		if !dispatched && count == 0 && ready.Len() > 0 {
 			e.mu.Lock()
 			paused := time.Now().Before(e.pause)
 			e.mu.Unlock()
-			retrying := false
-			for _, t := range nodes {
-				if t.n.State == "retry" {
-					retrying = true
-					break
-				}
-			}
-			if !paused && !retrying {
+			if !paused && len(delayed) == 0 {
 				return errors.New("retained staging prevents progress; intervention required")
 			}
 		}
-		if count == 0 && blocked > 0 { // Mark descendants of blocked parents explicitly, without stopping independent delayed tasks.
+		if count == 0 && len(blockedFolders) > 0 { // Mark descendants of blocked parents explicitly, without stopping independent delayed tasks.
 			changed := false
-			for _, t := range nodes {
-				if t.n.State == "completed" || t.n.State == "skipped" || t.n.State == "blocked" {
-					continue
-				}
-				p := nodes[t.n.Parent]
-				if t.n.Source.Path != "" && p != nil && p.n.State == "blocked" {
-					t.n.State = "blocked"
-					t.n.Reason = "parent requires intervention"
-					if err = e.save(t.id, &t.n); err != nil {
+			queue := blockedFolders
+			blockedFolders = nil
+			for len(queue) > 0 {
+				parent := queue[0]
+				queue = queue[1:]
+				for _, child := range children[parent.n.Source.Path] {
+					if child.n.State == "completed" || child.n.State == "skipped" || child.n.State == "blocked" {
+						continue
+					}
+					child.n.State = "blocked"
+					child.n.Reason = "parent requires intervention"
+					delete(delayed, child.id)
+					if err = e.save(child.id, &child.n); err != nil {
 						return err
 					}
+					blocked++
 					changed = true
+					if child.n.Source.IsDir {
+						queue = append(queue, child)
+					}
 				}
 			}
 			if changed {
@@ -345,6 +419,10 @@ func (e *Engine) Run(ctx context.Context) error {
 					}
 				} else {
 					t.n.State = "blocked"
+					blocked++
+					if t.n.Source.IsDir {
+						blockedFolders = append(blockedFolders, t)
+					}
 				}
 				if e.Auto {
 					var reason string
@@ -357,6 +435,9 @@ func (e *Engine) Run(ctx context.Context) error {
 				if err = e.save(t.id, &t.n); err != nil {
 					return err
 				}
+				if t.n.State == "retry" {
+					enqueue(t, time.Now())
+				}
 				if api != nil && (api.Code == 401 || api.Code == 403 && (api.Reason == "storageQuotaExceeded" || api.Reason == "insufficientPermissions")) {
 					return r.err
 				}
@@ -367,7 +448,16 @@ func (e *Engine) Run(ctx context.Context) error {
 			} else {
 				used -= allocated[t.id]
 				delete(allocated, t.id)
-
+				unresolved--
+				completed++
+				if !t.n.Source.IsDir {
+					confirmedBytes += t.n.Source.Size
+				} else {
+					now := time.Now()
+					for _, child := range children[t.n.Source.Path] {
+						enqueue(child, now)
+					}
+				}
 			}
 		case <-ticker.C:
 			now := time.Now()
@@ -379,10 +469,18 @@ func (e *Engine) Run(ctx context.Context) error {
 			e.mu.Lock()
 			recovering := e.pause.After(now)
 			e.mu.Unlock()
-			for _, t := range nodes {
-				if t.n.State == "retry" && t.n.RetryAt.After(now) {
+			next := time.Time{}
+			if recovering {
+				e.mu.Lock()
+				next = e.pause
+				e.mu.Unlock()
+			}
+			for _, t := range delayed {
+				if t.n.RetryAt.After(now) {
 					recovering = true
-					break
+					if !next.After(now) || t.n.RetryAt.Before(next) {
+						next = t.n.RetryAt
+					}
 				}
 			}
 			if e.Auto {
@@ -391,17 +489,6 @@ func (e *Engine) Run(ctx context.Context) error {
 				limit, reason = tuner.ObserveTransfer(now, transferred, duration, requests, pressure, recovering)
 				if reason != "" {
 					fmt.Fprintf(e.Progress, "Auto-workers: %d (%s)\n", limit, reason)
-				}
-			}
-			e.mu.Lock()
-			next := e.pause
-			e.mu.Unlock()
-			if !next.After(now) {
-				next = time.Time{}
-				for _, t := range nodes {
-					if t.n.RetryAt.After(now) && (next.IsZero() || t.n.RetryAt.Before(next)) {
-						next = t.n.RetryAt
-					}
 				}
 			}
 			waiting := time.Duration(0)
@@ -414,7 +501,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			}
 			fmt.Fprintf(e.Progress, "Drive metrics: w:%d/%d(%s) %.1fMiB/s cache:%.1f/%.1fGiB wait:%s\n", count, limit, mode, float64(transferred)/seconds/(1<<20), float64(used)/(1<<30), float64(capacity)/(1<<30), waiting)
 			if time.Since(lastPrint) > 10*time.Second {
-				fmt.Fprintf(e.Progress, "Drive progress: %d/%d entries, remaining %d, %.2f GiB confirmed, workers %d/%d, elapsed %s\n", completed, len(nodes), unresolved, float64(bytes)/(1<<30), count, limit, time.Since(started).Round(time.Second))
+				fmt.Fprintf(e.Progress, "Drive progress: %d/%d entries, remaining %d, %.2f GiB confirmed, workers %d/%d, elapsed %s\n", completed, len(nodes), unresolved, float64(confirmedBytes)/(1<<30), count, limit, time.Since(started).Round(time.Second))
 				lastPrint = time.Now()
 			}
 		case <-ctx.Done():

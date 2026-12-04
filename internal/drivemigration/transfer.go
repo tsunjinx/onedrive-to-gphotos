@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,16 @@ func (e *Engine) stageKey(id int64) []byte {
 	return h.Sum(nil)
 }
 func (e *Engine) save(id int64, n *Node) error { return e.Store.Save(id, n.State, n) }
+func propertySourceID(id string) string {
+	// Google Drive appProperties enforces a 124-byte UTF-8 limit on key+value.
+	// "onedrive_id" is 11 bytes; hash longer IDs to stay well below the cap.
+	if len("onedrive_id")+len(id) <= 120 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 func (e *Engine) metadata(n *Node) googledrive.File {
 	mime := n.Source.MimeType
 	if mime == "" || strings.HasPrefix(mime, "application/vnd.google-apps.") {
@@ -39,10 +50,12 @@ func (e *Engine) metadata(n *Node) googledrive.File {
 	if n.Source.IsDir && n.Source.Path == "" && n.ParentTarget == "" {
 		parents = nil
 	} // API defaults a new root to My Drive.
-	return googledrive.File{ID: n.TargetID, Name: n.Source.Name, MIME: mime, Parents: parents, Modified: n.Source.ModTime, Properties: map[string]string{"od2gp_job": e.Meta.ID, "onedrive_id": n.Source.ID}}
+	return googledrive.File{ID: n.TargetID, Name: n.Source.Name, MIME: mime, Parents: parents, Modified: n.Source.ModTime, Properties: map[string]string{"od2gp_job": e.Meta.ID, "onedrive_id": propertySourceID(n.Source.ID)}}
 }
 func (e *Engine) verify(n *Node, f googledrive.File) error {
-	if f.ID != n.TargetID || f.Name != n.Source.Name || f.Trashed || len(f.Parents) != 1 || f.Properties["od2gp_job"] != e.Meta.ID || f.Properties["onedrive_id"] != n.Source.ID {
+	propID := f.Properties["onedrive_id"]
+	idMatch := propID == n.Source.ID || propID == propertySourceID(n.Source.ID)
+	if f.ID != n.TargetID || f.Name != n.Source.Name || f.Trashed || len(f.Parents) != 1 || f.Properties["od2gp_job"] != e.Meta.ID || !idMatch {
 		return errors.New("destination identity/name/parent conflict; intervention required")
 	}
 	// Learn the actual My Drive parent from our own created folder, not by
@@ -79,8 +92,9 @@ func (e *Engine) transfer(ctx context.Context, id int64, n *Node) error {
 	if err := e.gate(ctx); err != nil {
 		return err
 	}
-	if n.TargetID == "" {
-		target, err := e.Destination.GenerateID(ctx)
+	freshID := n.TargetID == ""
+	if freshID {
+		target, err := e.nextTargetID(ctx)
 		if err != nil {
 			return err
 		}
@@ -89,19 +103,21 @@ func (e *Engine) transfer(ctx context.Context, id int64, n *Node) error {
 			return err
 		}
 	}
-	f, err := e.Destination.Get(ctx, n.TargetID)
-	if err == nil {
-		if err = e.verify(n, f); err != nil {
+	var api *googledrive.Error
+	if !freshID {
+		f, err := e.Destination.Get(ctx, n.TargetID)
+		if err == nil {
+			if err = e.verify(n, f); err != nil {
+				return err
+			}
+			return e.complete(id, n)
+		}
+		if !errors.As(err, &api) || api.Code != 404 {
 			return err
 		}
-		return e.complete(id, n)
-	}
-	var api *googledrive.Error
-	if !errors.As(err, &api) || api.Code != 404 {
-		return err
 	}
 	if n.Source.IsDir {
-		f, err = e.Destination.CreateFolder(ctx, e.metadata(n))
+		f, err := e.Destination.CreateFolder(ctx, e.metadata(n))
 		if err != nil {
 			return err
 		}
@@ -163,7 +179,18 @@ func (e *Engine) transfer(ctx context.Context, id int64, n *Node) error {
 	}
 	reader, err := staging.Open(e.stagePath(id), e.stageKey(id), n.Source.Size)
 	if err != nil {
-		return err
+		// Recover automatically if the retained staging file was lost or truncated on crash.
+		if removeErr := os.Remove(e.stagePath(id)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return removeErr
+		}
+		n.Hash = ""
+		n.Session = ""
+		n.Offset = 0
+		n.State = "downloading"
+		if saveErr := e.save(id, n); saveErr != nil {
+			return saveErr
+		}
+		return &sourceInterrupted{}
 	}
 	defer reader.Close()
 	if n.Session != "" {
@@ -199,7 +226,11 @@ func (e *Engine) transfer(ctx context.Context, id int64, n *Node) error {
 	if err = e.save(id, n); err != nil {
 		return err
 	}
-	buffer := make([]byte, 4<<20)
+	chunkBytes := int64(4 << 20)
+	if n.Source.Size > 16<<20 {
+		chunkBytes = 16 << 20
+	}
+	buffer := make([]byte, min(chunkBytes, n.Source.Size))
 	for n.Offset < n.Source.Size {
 		if err = e.gate(ctx); err != nil {
 			return err

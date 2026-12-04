@@ -92,3 +92,14 @@ func TestMetadataVerificationKeepsAmbiguousAndMissingFacts(t *testing.T) {
 		})
 	}
 }
+
+func TestMetadataMatchesAllowsExifOrientationSwap(t *testing.T) {
+	source := onedrive.Item{Name: "IMG_0001.JPG", MimeType: "image/jpeg", Width: 4032, Height: 3024, TakenTime: "2025-06-01T12:00:00Z"}
+	m := googlephotos.Media{ID: "rotated", Filename: "IMG_0001.JPG", MIME: "image/jpeg"}
+	m.Metadata.Width = "3024"
+	m.Metadata.Height = "4032"
+	m.Metadata.CreationTime = "2025-06-01T12:00:00Z"
+	if !metadataMatches(source, m) {
+		t.Fatal("expected EXIF-rotated portrait dimensions to match")
+	}
+}

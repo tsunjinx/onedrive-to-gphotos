@@ -518,3 +518,43 @@ func TestPackageSkipSurvivesTransferVerificationAndResume(t *testing.T) {
 		t.Fatal("skip lost on resume")
 	}
 }
+
+func TestMissingStagedFileRecoversInsteadOfBlocking(t *testing.T) {
+	e, _ := engineFixture(t)
+	ids, err := e.Store.IDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		var n Node
+		if err := e.Store.Load(id, &n); err != nil {
+			t.Fatal(err)
+		}
+		if n.Source.Path == "a.txt" {
+			n.State = "staged"
+			n.Hash = "deadbeef"
+			if err := e.Store.Save(id, n.State, &n); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.Run(ctx); err != nil {
+		t.Fatalf("expected automatic re-download recovery, got: %v", err)
+	}
+	if err := e.Verify(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLongSourceIDBoundedAppProperty(t *testing.T) {
+	longID := ""
+	for range 200 {
+		longID += "x"
+	}
+	prop := propertySourceID(longID)
+	if len("onedrive_id")+len(prop) > 124 {
+		t.Fatalf("appProperty exceeds 124 bytes: %d", len("onedrive_id")+len(prop))
+	}
+}

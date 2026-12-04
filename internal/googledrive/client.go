@@ -128,20 +128,37 @@ func (c Client) About(ctx context.Context) (About, error) {
 	return a, e
 }
 func (c Client) GenerateID(ctx context.Context) (string, error) {
-	r, e := c.request(ctx, "GET", api+"files/generateIds?count=1&space=drive&type=files", nil, nil)
+	ids, err := c.GenerateIDs(ctx, 1)
+	if err != nil {
+		return "", err
+	}
+	return ids[0], nil
+}
+
+// GenerateIDs allocates up to 1000 pre-generated Drive file IDs in a single request.
+func (c Client) GenerateIDs(ctx context.Context, count int) ([]string, error) {
+	if count < 1 || count > 1000 {
+		return nil, errors.New("Drive ID batch count must be 1-1000")
+	}
+	r, e := c.request(ctx, "GET", api+"files/generateIds?count="+strconv.Itoa(count)+"&space=drive&type=files", nil, nil)
 	if e != nil {
-		return "", e
+		return nil, e
 	}
 	var out struct {
 		IDs []string `json:"ids"`
 	}
 	if e = decode(r, &out); e != nil {
-		return "", e
+		return nil, e
 	}
-	if len(out.IDs) != 1 || out.IDs[0] == "" {
-		return "", errors.New("Drive did not return an ID")
+	if len(out.IDs) == 0 {
+		return nil, errors.New("Drive did not return an ID")
 	}
-	return out.IDs[0], nil
+	for _, id := range out.IDs {
+		if id == "" {
+			return nil, errors.New("Drive returned an empty ID")
+		}
+	}
+	return out.IDs, nil
 }
 func (c Client) Get(ctx context.Context, id string) (File, error) {
 	var f File

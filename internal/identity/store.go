@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"runtime"
+	"unicode/utf16"
 
 	"github.com/zalando/go-keyring"
 )
@@ -39,7 +41,7 @@ func Save(provider string, s Session) error {
 	if err != nil {
 		return errors.New("cannot encode credentials")
 	}
-	if len(data) > 2000 {
+	if len(data) > 2000 || (runtime.GOOS == "windows" && len(utf16.Encode([]rune(string(data))))*2 > 2560) {
 		return errors.New("offline credential exceeds secure-store limit; no plaintext fallback is available")
 	}
 	if err := keyring.Set(service, provider, string(data)); err != nil {

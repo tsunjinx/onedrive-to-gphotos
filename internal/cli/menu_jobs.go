@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -69,7 +70,7 @@ func loadMenuJob(file, id string) (menuJob, error) {
 	if err != nil {
 		return job, err
 	}
-	store, err := journal.Open(file, key, false)
+	store, err := journal.OpenReadOnly(file, key)
 	if err != nil {
 		return job, err
 	}
@@ -85,36 +86,44 @@ func loadMenuJob(file, id string) (menuJob, error) {
 	job.Folder, job.Created, job.Incomplete = meta.Folder, meta.Created, !meta.InventoryComplete
 	job.InventoryComplete, job.ExcludePersonalVault = meta.InventoryComplete, meta.ExcludePersonalVault
 	job.DriveID, job.GoogleSubject = meta.DriveID, meta.GoogleSubject
-	ids, err := store.IDs()
+	counts, err := store.StateCounts()
 	if err != nil {
 		return job, err
 	}
-	job.Total = len(ids)
-	for _, id := range ids {
-		var item migration.Item
-		if err := store.Load(id, &item); err != nil {
-			return job, err
-		}
-		switch item.State {
+	for state, n := range counts {
+		job.Total += n
+		switch state {
 		case "completed":
-			job.Completed++
+			job.Completed += n
 		case "skipped":
-			job.Skipped++
+			job.Skipped += n
 		case "needs_review":
-			job.NeedsReview++
+			job.NeedsReview += n
+			job.Incomplete = true
+		case "processing":
+			job.Processing += n
 			job.Incomplete = true
 		case "processing_failed":
 		default:
 			job.Incomplete = true
 		}
-		if item.State == "creating" && !item.CanRetryCreation(time.Now()) {
-			job.Uncertain++
-		}
-		if item.State == "processing" {
-			job.Processing++
-		}
-		if item.State != "discovered" && item.State != "skipped" {
+		if state != "discovered" && state != "skipped" && n > 0 {
 			job.Started = true
+		}
+	}
+	if counts["creating"] > 0 {
+		now := time.Now()
+		if err := store.LoadRecords("creating", func(_ int64, _ string, plain []byte) error {
+			var item migration.Item
+			if err := json.Unmarshal(plain, &item); err != nil {
+				return err
+			}
+			if !item.CanRetryCreation(now) {
+				job.Uncertain++
+			}
+			return nil
+		}); err != nil {
+			return job, err
 		}
 	}
 	return job, nil

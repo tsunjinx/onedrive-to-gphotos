@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.2'
-          cache: false
+          cache: true
       - name: Offline bootstrap tests
         if: runner.os == 'macOS'
         run: python3 -m unittest discover -s tests -v
@@ -70,7 +70,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.2'
-          cache: false
+          cache: true
       - name: Native shell and desktop entry menu
         if: matrix.shell == 'powershell'
         shell: powershell
@@ -92,7 +92,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.2'
-          cache: false
+          cache: true
       - run: go build -trimpath -o dist/od2gp-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.suffix }} ./cmd/od2gp
         env:
           GOOS: ${{ matrix.goos }}

@@ -79,13 +79,16 @@ func (c Client) request(ctx context.Context, method, address string, headers map
 		}
 		var network *net.OpError
 		var dns *net.DNSError
-		if errors.As(err, &network) || errors.As(err, &dns) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		var temporary interface{ Temporary() bool }
+		if errors.As(err, &network) || errors.As(err, &dns) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &temporary) && temporary.Temporary()) {
 			return nil, nil, &ConnectionError{}
 		}
 		return nil, nil, errors.New("Google Photos request failed; check sign-in and connectivity")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Drain small error bodies so HTTP/1.1 connections can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		when := time.Now().Add(30 * time.Second)
 		if seconds, err := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 			// Saturate very large values instead of overflowing into a short pause.
@@ -190,4 +193,34 @@ func (c Client) Get(ctx context.Context, id string) (Media, error) {
 		return Media{}, errors.New("invalid Google media status response")
 	}
 	return media, nil
+}
+
+// BatchGet fetches up to 50 media items in a single API request to conserve daily quota.
+func (c Client) BatchGet(ctx context.Context, ids []string) (map[string]Media, error) {
+	if len(ids) < 1 || len(ids) > 50 {
+		return nil, errors.New("mediaItems:batchGet requires 1-50 IDs")
+	}
+	q := url.Values{}
+	for _, id := range ids {
+		q.Add("mediaItemIds", id)
+	}
+	_, body, err := c.request(ctx, "GET", base+"mediaItems:batchGet?"+q.Encode(), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Results []struct {
+			Media Media `json:"mediaItem"`
+		} `json:"mediaItemResults"`
+	}
+	if json.Unmarshal(body, &resp) != nil {
+		return nil, errors.New("invalid Google media batch status response")
+	}
+	out := make(map[string]Media, len(resp.Results))
+	for _, r := range resp.Results {
+		if r.Media.ID != "" {
+			out[r.Media.ID] = r.Media
+		}
+	}
+	return out, nil
 }

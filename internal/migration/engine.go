@@ -217,58 +217,75 @@ func (e *Engine) Run(ctx context.Context, meta *Meta) error {
 			return err
 		}
 	}
-	ids, err := e.Store.IDs()
+	// Upgrade explicit rejections saved by older versions without scanning completed records.
+	if err := e.Store.LoadRecords("uploaded", func(id int64, _ string, plain []byte) error {
+		var item Item
+		if err := json.Unmarshal(plain, &item); err != nil {
+			return err
+		}
+		if item.Reason == (&googlephotos.ItemError{Code: 6}).Error() {
+			item.State = "needs_review"
+			return e.Store.Save(id, item.State, &item)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := e.Store.LoadRecords("needs_review", func(id int64, _ string, plain []byte) error {
+		var item Item
+		if err := json.Unmarshal(plain, &item); err != nil {
+			return err
+		}
+		fmt.Fprintf(e.Progress, "[%d] %q: needs review; retained staging, continuing other files.\n", id, item.Path)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := e.Store.LoadRecords("skipped", func(id int64, _ string, plain []byte) error {
+		var item Item
+		if err := json.Unmarshal(plain, &item); err != nil {
+			return err
+		}
+		if strings.HasPrefix(item.Reason, "already completed in saved job ") {
+			return e.cleanupDeduplicated(id)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	counts, err := e.Store.StateCounts()
 	if err != nil {
 		return err
 	}
-	// Upgrade the explicit rejection saved by older versions without resending it.
-	for _, id := range ids {
-		var item Item
-		if err := e.Store.Load(id, &item); err != nil {
-			return err
-		}
-		if item.State == "uploaded" && item.Reason == (&googlephotos.ItemError{Code: 6}).Error() {
-			item.State = "needs_review"
-			if err := e.Store.Save(id, item.State, &item); err != nil {
-				return err
-			}
-		}
-		if item.State == "needs_review" {
-			fmt.Fprintf(e.Progress, "[%d] %q: needs review; retained staging, continuing other files.\n", id, item.Path)
-		}
-	}
-	for _, id := range ids {
-		var item Item
-		if err := e.Store.Load(id, &item); err != nil {
-			return err
-		}
-		if item.State == "skipped" && strings.HasPrefix(item.Reason, "already completed in saved job ") {
-			if err := e.cleanupDeduplicated(id); err != nil {
-				return err
-			}
-		}
-	}
-	completedIdx := e.loadCompleted(meta)
-	if completedIdx != nil {
-		for _, id := range ids {
-			var item Item
-			if err := e.Store.Load(id, &item); err != nil {
-				return err
-			}
-			if item.State == "discovered" || item.State == "downloading" || item.State == "staged" {
-				if ref, ok := completedIdx.Match(item.Source, item.Path); ok {
-
-					item.State = "skipped"
-					item.Reason = fmt.Sprintf("already completed in saved job %s", ref.JobID)
-					if err := e.Store.Save(id, item.State, &item); err != nil {
+	if counts["discovered"]+counts["downloading"]+counts["staged"] > 0 {
+		if completedIdx := e.loadCompleted(meta); completedIdx != nil {
+			for _, state := range []string{"discovered", "downloading", "staged"} {
+				if counts[state] == 0 {
+					continue
+				}
+				if err := e.Store.LoadRecords(state, func(id int64, _ string, plain []byte) error {
+					var item Item
+					if err := json.Unmarshal(plain, &item); err != nil {
 						return err
 					}
-					if err := e.cleanupDeduplicated(id); err != nil {
-						return err
+					if ref, ok := completedIdx.Match(item.Source, item.Path); ok {
+						item.State = "skipped"
+						item.Reason = fmt.Sprintf("already completed in saved job %s", ref.JobID)
+						if err := e.Store.Save(id, item.State, &item); err != nil {
+							return err
+						}
+						return e.cleanupDeduplicated(id)
 					}
+					return nil
+				}); err != nil {
+					return err
 				}
 			}
 		}
+	}
+	ids, err := e.Store.IDs()
+	if err != nil {
+		return err
 	}
 	if e.Workers >= 1 {
 		if err := e.runParallel(ctx, meta, ids); err != nil {
@@ -276,18 +293,7 @@ func (e *Engine) Run(ctx context.Context, meta *Meta) error {
 		}
 		// Status polling follows transfer/commit so slow video processing cannot
 		// hold up file scheduling. Saved IDs make this phase independently resumable.
-		for _, id := range ids {
-			var item Item
-			if err := e.Store.Load(id, &item); err != nil {
-				return err
-			}
-			if item.State == "processing" {
-				if err := e.transferWithRetries(ctx, meta, id, &item); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		return e.pollProcessing(ctx, meta)
 	}
 	type serialTask struct {
 		id   int64

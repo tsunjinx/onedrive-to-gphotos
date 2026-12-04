@@ -129,7 +129,7 @@ func LoadCompletedIndex(jobsDir, currentJobID, driveID, googleSubject string, re
 		if err != nil {
 			continue
 		}
-		otherStore, err := journal.Open(dbPath, key, false)
+		otherStore, err := journal.OpenReadOnly(dbPath, key)
 		if err != nil {
 			continue
 		}

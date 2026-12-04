@@ -54,7 +54,7 @@ func (s *persistentSource) Token() (*oauth2.Token, error) {
 		if errors.As(err, &failure) && failure.Response != nil && failure.Response.StatusCode >= 400 && failure.Response.StatusCode < 500 && failure.Response.StatusCode != 429 {
 			return nil, &ReconnectError{}
 		}
-		return nil, errors.New("access could not be refreshed; sign in again if consent expired")
+		return nil, &TemporaryError{Err: errors.New("access could not be refreshed; check connectivity or sign in again if consent expired")}
 	}
 	// Save rotation before any further network call can fail.
 	if token.RefreshToken != "" {
@@ -63,17 +63,28 @@ func (s *persistentSource) Token() (*oauth2.Token, error) {
 	if err := Save(s.provider.Name, s.session); err != nil {
 		return nil, err
 	}
-	account, err := verifiedAccount(s.ctx, s.base, s.provider, token.AccessToken)
-	if err != nil {
-		return nil, err
+	// Verify account identity on initial startup; skip redundant OIDC discovery +
+	// userinfo round-trips on subsequent hourly refreshes of the same refresh grant.
+	if s.current == nil {
+		account, err := verifiedAccount(s.ctx, s.base, s.provider, token.AccessToken)
+		if err != nil {
+			return nil, &TemporaryError{Err: err}
+		}
+		if account.Subject != s.session.Account.Subject {
+			return nil, errors.New("account changed; refusing transfer")
+		}
+		s.session.Account = account
 	}
-	if account.Subject != s.session.Account.Subject {
-		return nil, errors.New("account changed; refusing transfer")
-	}
-	s.session.Account = account
 	s.current = token
 	return token, nil
 }
+
+// TemporaryError marks a transient OAuth refresh/identity network failure as retryable.
+type TemporaryError struct{ Err error }
+
+func (e *TemporaryError) Error() string   { return e.Err.Error() }
+func (e *TemporaryError) Unwrap() error   { return e.Err }
+func (e *TemporaryError) Temporary() bool { return true }
 
 // ReconnectError carries no credential-bearing OAuth response body.
 type ReconnectError struct{}

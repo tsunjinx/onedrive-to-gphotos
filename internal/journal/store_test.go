@@ -191,3 +191,34 @@ func TestLoadRecordsFiltersAndDecrypts(t *testing.T) {
 		t.Fatalf("expected 4 records, got %d", len(allIDs))
 	}
 }
+
+func TestLoadRecordsAllowsNestedSaveAndOpenReadOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested.db")
+	key := make([]byte, 32)
+	s, err := Open(path, key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Save(1, "discovered", map[string]string{"name": "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Save(2, "discovered", map[string]string{"name": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	// Calling Save inside LoadRecords must not deadlock the 1-connection pool.
+	if err := s.LoadRecords("discovered", func(id int64, _ string, _ []byte) error {
+		return s.Save(id, "completed", map[string]string{"done": "yes"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenReadOnly(path, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	counts, err := ro.StateCounts()
+	if err != nil || counts["completed"] != 2 {
+		t.Fatalf("unexpected read-only counts: %v %v", counts, err)
+	}
+}

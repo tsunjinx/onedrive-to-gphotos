@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -91,18 +92,48 @@ func Open(path string, key []byte, create bool) (*Store, error) {
 		return fail(errors.New("journal full durability not applied"))
 	}
 	if create {
-		_, err = db.Exec("CREATE TABLE records (id INTEGER PRIMARY KEY, state TEXT NOT NULL, data BLOB NOT NULL);")
+		_, err = db.Exec("CREATE TABLE records (id INTEGER PRIMARY KEY, state TEXT NOT NULL, data BLOB NOT NULL); CREATE INDEX IF NOT EXISTS idx_records_state ON records(state) WHERE id > 0;")
 	} else {
 		var integrity string
 		err = db.QueryRow("PRAGMA quick_check").Scan(&integrity)
 		if err == nil && integrity != "ok" {
 			err = errors.New("job journal integrity check failed")
 		}
+		if err == nil {
+			_, err = db.Exec("CREATE INDEX IF NOT EXISTS idx_records_state ON records(state) WHERE id > 0;")
+		}
 	}
 	if err != nil {
 		return fail(err)
 	}
 	return s, nil
+}
+
+// OpenReadOnly opens an existing journal without modifying pragmas or taking write locks,
+// safe for concurrent status, report, menu listing, and cross-job deduplication.
+func OpenReadOnly(path string, key []byte) (*Store, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, errors.New("saved job not found")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout(5000)&_pragma=query_only(1)"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, aead: aead, Key: key}, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Save(id int64, state string, value any) error {
@@ -136,39 +167,57 @@ func (s *Store) Load(id int64, value any) error {
 }
 
 // LoadRecords scans records matching stateFilter (or all id > 0 if stateFilter is "").
-// For each matching record, it decrypts the payload and calls yield with id, state, and plain JSON bytes.
-// If yield returns an error, scanning stops and that error is returned.
+// It fetches bounded pages and closes each SQLite cursor before invoking yield so
+// callbacks can safely call Store methods without deadlocking the single-conn pool.
 func (s *Store) LoadRecords(stateFilter string, yield func(id int64, state string, plain []byte) error) error {
-	var rows *sql.Rows
-	var err error
-	if stateFilter != "" {
-		rows, err = s.db.Query("SELECT id, state, data FROM records WHERE id>0 AND state=? ORDER BY id", stateFilter)
-	} else {
-		rows, err = s.db.Query("SELECT id, state, data FROM records WHERE id>0 ORDER BY id")
+	type rawRow struct {
+		id    int64
+		state string
+		data  []byte
 	}
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var state string
-		var data []byte
-		if err := rows.Scan(&id, &state, &data); err != nil {
-			return err
+	var after int64
+	for {
+		var rows *sql.Rows
+		var err error
+		if stateFilter != "" {
+			rows, err = s.db.Query("SELECT id, state, data FROM records WHERE id>? AND state=? ORDER BY id LIMIT 256", after, stateFilter)
+		} else {
+			rows, err = s.db.Query("SELECT id, state, data FROM records WHERE id>? ORDER BY id LIMIT 256", after)
 		}
-		if len(data) < s.aead.NonceSize() {
-			return errors.New("damaged encrypted job record")
-		}
-		plain, err := s.aead.Open(nil, data[:s.aead.NonceSize()], data[s.aead.NonceSize():], []byte(fmt.Sprintf("%d:%s", id, state)))
 		if err != nil {
-			return errors.New("job record authentication failed; do not discard the journal")
-		}
-		if err := yield(id, state, plain); err != nil {
 			return err
 		}
+		batch := make([]rawRow, 0, 256)
+		for rows.Next() {
+			var r rawRow
+			if err := rows.Scan(&r.id, &r.state, &r.data); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, r)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, r := range batch {
+			if len(r.data) < s.aead.NonceSize() {
+				return errors.New("damaged encrypted job record")
+			}
+			plain, err := s.aead.Open(nil, r.data[:s.aead.NonceSize()], r.data[s.aead.NonceSize():], []byte(fmt.Sprintf("%d:%s", r.id, r.state)))
+			if err != nil {
+				return errors.New("job record authentication failed; do not discard the journal")
+			}
+			if err := yield(r.id, r.state, plain); err != nil {
+				return err
+			}
+		}
+		after = batch[len(batch)-1].id
 	}
-	return rows.Err()
 }
 func (s *Store) IDs() ([]int64, error) {
 	rows, err := s.db.Query("SELECT id FROM records WHERE id>0 ORDER BY id")
